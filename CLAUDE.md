@@ -10,11 +10,11 @@ model weights to a user's review history and needs Nx, which is an optional
 dependency: the `ExFsrs.Optimizer.*` modules are wrapped in
 `if Code.ensure_loaded?(Nx)` and are not compiled without it.
 
-`mix.exs` depends on stock hex Nx. `model: :loop` (used by the bench scripts,
-not by the default optimizer path) needs an Nx carrying a fix for f64
-gradients through `while` that is not yet upstream; a local checkout with it
-is at `../nx/nx`, branch `fix/while-grad-f64`. Set `EX_FSRS_NX_PATH=../nx/nx`
-before `mix deps.get` to use it. See `bench/NX_WHILE_GRAD_F64.md`.
+`mix.exs` accepts hex Nx 0.13 or 1.x. `model: :loop` (used by the bench
+scripts, not by the default optimizer path) needs Nx 1.0 or later: 0.13
+computes wrong f64 gradients through `while`, and `:loop` refuses to run on it.
+See `bench/NX_WHILE_GRAD_F64.md`. Set `EX_FSRS_NX_PATH` before `mix deps.get`
+to build against a local Nx checkout instead.
 
 ## Commands
 
@@ -26,7 +26,7 @@ mix test --include dataset        # also run tests needing the gated Anki datase
 mix ci                            # compile --warnings-as-errors, format, test, credo --strict,
                                   # dialyzer, ex_dna --max-clones 0, reach.check
 mix docs                          # ex_doc
-EX_FSRS_NX_PATH=../nx/nx MIX_ENV=test mix run bench/temporal_eval.exs  # needs dataset + patched Nx
+MIX_ENV=test mix run bench/temporal_eval.exs  # needs the dataset
 ```
 
 `mix ci` must pass before a change is done. `ex_dna --max-clones 0` means any

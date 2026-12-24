@@ -1,8 +1,7 @@
-# Needs an Nx carrying the `while` f64 gradient fix (bench/NX_WHILE_GRAD_F64.md):
-# this script trains with `model: :loop` for speed, and stock Nx computes wrong
-# gradients through `while`. Point EX_FSRS_NX_PATH at a patched checkout before
-# `mix deps.get`; on stock Nx the optimizer refuses `:loop` rather than train on
-# bad gradients, and the script stops with that error.
+# Needs Nx 1.0 or later: this script trains with `model: :loop` for speed, and
+# Nx 0.13 computes wrong f64 gradients through `while`
+# (bench/NX_WHILE_GRAD_F64.md). There the optimizer refuses `:loop` rather than
+# train on bad gradients, and the script stops with that error.
 #
 # Compares optimizer variants on held-out cards across every fetched collection.
 #

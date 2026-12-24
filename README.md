@@ -50,16 +50,15 @@ compiled:
 
 ```elixir
 {:ex_fsrs, git: "https://github.com/danielgrover/ex_fsrs"},
-{:nx, "~> 0.13"}
+{:nx, "~> 1.0"}
 ```
 
-Stock Nx is all the optimizer needs. One opt-in path, `model: :loop`,
-additionally needs `:exla` and an Nx carrying a fix for f64 gradients through
-`while` that is not yet upstream (see
+Nx 0.13 also works for the default model. One opt-in path, `model: :loop`,
+needs Nx 1.0 or later, and `:exla` to be worth using: Nx 0.13 computes wrong
+f64 gradients through `while` (see
 [`bench/NX_WHILE_GRAD_F64.md`](bench/NX_WHILE_GRAD_F64.md)). The default model
 does not use `while`, and `:loop` checks at startup and refuses to run on an
-unpatched Nx rather than train on wrong gradients. To use it, set
-`EX_FSRS_NX_PATH` to a patched checkout before `mix deps.get`.
+Nx with that bug rather than train on wrong gradients.
 
 ## Scheduling
 
@@ -445,12 +444,10 @@ mix test --include dataset
 The `bench/` directory holds the evaluation scripts behind the numbers above
 (`temporal_eval.exs`, `holdout_eval.exs`, `gamma_sweep.exs`, `noise_floor.exs`)
 and the write-up of the Nx gradient bug. They train with `model: :loop` for
-speed, so they need the patched Nx described there:
+speed, so they need Nx 1.0 or later, which `mix.lock` has:
 
 ```bash
-EX_FSRS_NX_PATH=../nx/nx mix deps.get
-EX_FSRS_NX_PATH=../nx/nx MIX_ENV=test mix run bench/temporal_eval.exs
-mix deps.get   # afterwards: back to stock Nx (mix.lock is untouched either way)
+MIX_ENV=test mix run bench/temporal_eval.exs
 ```
 
 `examples/demo.exs` walks cards through every state transition and prints what

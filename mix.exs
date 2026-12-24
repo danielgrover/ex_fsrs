@@ -81,7 +81,7 @@ defmodule ExFsrs.MixProject do
     [
       # Optional: only needed for ExFsrs.Optimizer. Scheduling stays dependency-free.
       nx_dep(),
-      {:exla, "~> 0.13", optional: true},
+      {:exla, "~> 0.13 or ~> 1.0", optional: true},
       {:ex_slop, "~> 0.4", only: [:dev, :test], runtime: false},
       {:reach, "~> 2.0", only: [:dev, :test], runtime: false},
       {:ex_dna, "~> 1.0", only: [:dev, :test], runtime: false},
@@ -92,14 +92,13 @@ defmodule ExFsrs.MixProject do
     ]
   end
 
-  # Stock Nx runs the optimizer. Only `model: :loop`, which the bench scripts
-  # use for speed, needs an Nx carrying the `while` f64 gradient fix described
-  # in bench/NX_WHILE_GRAD_F64.md. Point EX_FSRS_NX_PATH at such a checkout
-  # (e.g. ../nx/nx) to run them; otherwise `:loop` refuses to run and the
-  # default `:batched` model is used.
+  # Either Nx series runs the optimizer. Only `model: :loop`, which the bench
+  # scripts use for speed, needs 1.0 or later, where the `while` f64 gradient
+  # bug described in bench/NX_WHILE_GRAD_F64.md is fixed; on 0.13 it refuses to
+  # run. Set EX_FSRS_NX_PATH to build against a local Nx checkout instead.
   defp nx_dep do
     case System.get_env("EX_FSRS_NX_PATH") do
-      nil -> {:nx, "~> 0.13", optional: true}
+      nil -> {:nx, "~> 0.13 or ~> 1.0", optional: true}
       path -> {:nx, path: path, override: true, optional: true}
     end
   end
