@@ -1,6 +1,6 @@
 # ExFsrs
 
-**FSRS-6 spaced repetition scheduling in Elixir, with an optional parameter optimizer.**
+**FSRS-6 spaced repetition scheduling in Elixir, with FSRS-7 as an option and an optional parameter optimizer.**
 
 [![Elixir](https://img.shields.io/badge/Lang-Elixir-purple.svg)](https://elixir-lang.org/)
 
@@ -24,6 +24,7 @@ which fits the 21 model weights to a user's own review history, needs
   - [Storing cards and review logs](#storing-cards-and-review-logs)
   - [Retrievability and rescheduling](#retrievability-and-rescheduling)
   - [Burying, suspending and late reviews](#burying-suspending-and-late-reviews)
+  - [FSRS-7](#fsrs-7)
 - [Optimizing parameters](#optimizing-parameters)
   - [Fitting it into an application](#fitting-it-into-an-application)
   - [The upgrades, and what they are worth](#the-upgrades-and-what-they-are-worth)
@@ -108,7 +109,7 @@ scheduler =
     relearning_steps: [10.0],       # minutes
     maximum_interval: 365,          # days; default 36_500
     enable_fuzzing: false,          # default true
-    parameters: personal_weights    # 21 floats; default FSRS-6 weights
+    parameters: personal_weights    # 21 floats; default FSRS-6 weights. 34 for FSRS-7
   )
 
 {card, log} = ExFsrs.Scheduler.review_card(scheduler, card, :good, DateTime.utc_now())
@@ -132,7 +133,7 @@ default.
 ```elixir
 ExFsrs.to_map(card)
 #=> %{"card_id" => 1, "state" => "review", "step" => nil, "stability" => 5.1,
-#     "difficulty" => 4.9, "due" => "2024-06-12T09:00:00Z", "last_review" => "..."}
+#     "stability_fast" => nil, "difficulty" => 4.9, "due" => "2024-06-12T09:00:00Z", "last_review" => "..."}
 
 card == card |> ExFsrs.to_map() |> ExFsrs.from_map()
 #=> true
@@ -174,6 +175,43 @@ forgetting curve is for.
 The one trap is at the boundary: **do not write a review log for a bury or a
 suspend.** They are not reviews. Log what `review_card` returns and nothing
 else.
+
+### FSRS-7
+
+FSRS-6 is the default. Give a scheduler FSRS-7's 34 weights to use that model
+instead:
+
+```elixir
+fsrs7 = ExFsrs.Scheduler.new(parameters: ExFsrs.FSRS7.default_parameters())
+{card, log} = ExFsrs.Scheduler.review_card(fsrs7, ExFsrs.new(), :good)
+card.stability_fast   #=> 3.13768
+```
+
+Steps, fuzz, the interval cap and review logs work the same. What changes:
+
+* **Elapsed time is exact.** 23 hours is 0.96 days, not 0. There is no same-day
+  rule.
+* **Cards have a second stability**, `stability_fast`, to store alongside the
+  first. It is `nil` under FSRS-6.
+* **`stability` is no longer the 90% interval.** Use
+  `ExFsrs.Scheduler.next_interval/2` with the card.
+* **Intervals differ a lot.** With the default weights at 90% retention, a first
+  Easy is 54 days rather than 8.
+
+Intervals are still whole days and at least 1. The model itself can ask for
+less, about 3 seconds after a first Again, but anything sooner than a day comes
+from the learning steps. `ts-fsrs` differs here: it lets a long model interval
+override a step. `ExFsrs.FSRS7.next_interval/3` gives the exact figure.
+
+The two models cannot share a card's memory, and mixing them raises rather than
+scheduling from the wrong numbers. Replay a card's logs to move it either way:
+
+```elixir
+card = ExFsrs.Scheduler.reschedule_card(fsrs7, card, logs_for_that_card)
+```
+
+The replay also recomputes `due`. To keep the old date, put it back afterwards.
+The optimizer fits and scores FSRS-6 weights only.
 
 ## Optimizing parameters
 
@@ -414,6 +452,7 @@ little faster than linearly with review count. See
 |-------------------------|---------------------------------------------------------------------|
 | `ExFsrs`                | the card struct; `new/1`, `review_card/4`, `get_retrievability/2`, `reschedule_card/2`, `to_map/1`, `from_map/1` |
 | `ExFsrs.Scheduler`      | the algorithm and its configuration; `new/1`, `review_card/5`, `next_interval/2`, `get_fuzzed_interval/2`, `get_retrievability/3`, `reschedule_card/3` |
+| `ExFsrs.FSRS7`          | the FSRS-7 model; `default_parameters/0`, `next_memory/4`, `retrievability/3`, `next_interval/3` |
 | `ExFsrs.ReviewLog`      | one review; `new/4`, `to_map/1`, `from_map/1`                        |
 | `ExFsrs.Optimizer`      | `compute_optimal_parameters/2`, `batch_loss/2`, `evaluate/2`, `predictions/2` |
 | `ExFsrs.Optimizer.Data` | review logs → training sequences; `build_sequences/2`, `build_sequences_from_elapsed/1`, `apply_recency_weights/2`, `remove_outliers/1` |

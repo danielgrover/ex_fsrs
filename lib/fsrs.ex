@@ -1,6 +1,6 @@
 defmodule ExFsrs do
   @moduledoc """
-  A flashcard as FSRS-6 sees it, and the simplest way to review one.
+  A flashcard as FSRS sees it, and the simplest way to review one.
 
   The struct holds everything the scheduler needs to know about a card: where
   it is in the learning state machine, its memory state (stability and
@@ -25,7 +25,9 @@ defmodule ExFsrs do
     * `step` — position in the learning or relearning steps, or `nil` in
       `:review`.
     * `stability` — days until retrievability is expected to fall to 90%.
-      `nil` before the first review.
+      `nil` before the first review. Under FSRS-7 this is the slow stability,
+      which is not a number of days until anything: see `ExFsrs.FSRS7`.
+    * `stability_fast` — FSRS-7's second stability. Always `nil` under FSRS-6.
     * `difficulty` — 1.0 (easiest) to 10.0. `nil` before the first review.
     * `due` — when the card should next be shown.
     * `last_review` — when it was last shown, or `nil`.
@@ -44,6 +46,7 @@ defmodule ExFsrs do
           state: state(),
           step: non_neg_integer() | nil,
           stability: float() | nil,
+          stability_fast: float() | nil,
           difficulty: float() | nil,
           due: DateTime.t(),
           last_review: DateTime.t() | nil
@@ -57,7 +60,16 @@ defmodule ExFsrs do
 
   @states %{"learning" => :learning, "review" => :review, "relearning" => :relearning}
 
-  defstruct [:card_id, :state, :step, :stability, :difficulty, :due, :last_review]
+  defstruct [
+    :card_id,
+    :state,
+    :step,
+    :stability,
+    :stability_fast,
+    :difficulty,
+    :due,
+    :last_review
+  ]
 
   @doc """
   Builds a card.
@@ -77,6 +89,7 @@ defmodule ExFsrs do
       state: Keyword.get(opts, :state, :learning),
       step: Keyword.get(opts, :step, 0),
       stability: opts[:stability],
+      stability_fast: opts[:stability_fast],
       difficulty: opts[:difficulty],
       due: Keyword.get_lazy(opts, :due, &DateTime.utc_now/0),
       last_review: opts[:last_review]
@@ -133,6 +146,7 @@ defmodule ExFsrs do
         "state" => "learning",
         "step" => 0,
         "stability" => nil,
+        "stability_fast" => nil,
         "difficulty" => nil,
         "due" => "2024-01-01T00:00:00Z",
         "last_review" => nil
@@ -145,6 +159,8 @@ defmodule ExFsrs do
       "state" => Atom.to_string(card.state),
       "step" => card.step,
       "stability" => card.stability,
+      # Absent from a struct stored whole by a version without this field.
+      "stability_fast" => Map.get(card, :stability_fast),
       "difficulty" => card.difficulty,
       "due" => DateTime.to_iso8601(card.due),
       "last_review" => card.last_review && DateTime.to_iso8601(card.last_review)
@@ -169,6 +185,7 @@ defmodule ExFsrs do
       state: parse_state(field(map, :state)),
       step: field(map, :step),
       stability: field(map, :stability),
+      stability_fast: field(map, :stability_fast),
       difficulty: field(map, :difficulty),
       due: parse_datetime!(field(map, :due), "due"),
       last_review: parse_optional_datetime!(field(map, :last_review), "last_review")

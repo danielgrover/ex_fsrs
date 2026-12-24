@@ -41,7 +41,7 @@ defmodule ExFsrs.MixProject do
       main: "readme",
       extras: ["README.md", "bench/NX_WHILE_GRAD_F64.md"],
       groups_for_modules: [
-        Scheduling: [ExFsrs, ExFsrs.Scheduler, ExFsrs.ReviewLog],
+        Scheduling: [ExFsrs, ExFsrs.Scheduler, ExFsrs.ReviewLog, ExFsrs.FSRS7],
         Optimizer: [
           ExFsrs.Optimizer,
           ExFsrs.Optimizer.Data,

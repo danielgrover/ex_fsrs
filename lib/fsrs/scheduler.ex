@@ -1,8 +1,8 @@
 defmodule ExFsrs.Scheduler do
   @moduledoc """
-  The FSRS-6 scheduling algorithm.
+  The FSRS scheduling algorithm: FSRS-6 by default, FSRS-7 on request.
 
-  A scheduler holds the 21 model weights and the scheduling policy built around
+  A scheduler holds the model weights and the scheduling policy built around
   them: the target retention, the learning and relearning steps, the interval
   cap, and whether intervals are fuzzed. It is a plain struct with no process
   behind it, so one scheduler can serve any number of cards concurrently.
@@ -30,7 +30,24 @@ defmodule ExFsrs.Scheduler do
 
   Time units: steps are **minutes**, `next_interval/2` returns **days**, and
   `maximum_interval` is in **days**.
+
+  ## FSRS-7
+
+  The number of weights picks the model: 21 for FSRS-6, 34 for FSRS-7.
+
+      ExFsrs.Scheduler.new(parameters: ExFsrs.FSRS7.default_parameters())
+
+  The state machine, steps, interval cap and fuzz work the same way. Memory
+  follows `ExFsrs.FSRS7` instead, which uses the exact time between reviews and
+  keeps a second stability on the card, `stability_fast`. Intervals are still
+  whole days and at least 1, so steps are what schedules anything sooner.
+
+  A card belongs to the model that last reviewed it. Using it with the other one
+  raises `ArgumentError`; `reschedule_card/3` moves it across by replaying its
+  history.
   """
+
+  alias ExFsrs.FSRS7
 
   @ratings [:again, :hard, :good, :easy]
   @rating_numbers %{again: 1, hard: 2, good: 3, easy: 4}
@@ -41,6 +58,7 @@ defmodule ExFsrs.Scheduler do
   @maximum_interval 36_500
   @stability_min 0.001
   @parameter_count 21
+  @fsrs7_parameter_count FSRS7.parameter_count()
 
   @default_parameters [
     # w[0..3]: initial stability after a first rating of Again, Hard, Good, Easy
@@ -100,8 +118,9 @@ defmodule ExFsrs.Scheduler do
           relearning_steps: [number()],
           maximum_interval: pos_integer(),
           enable_fuzzing: boolean(),
-          decay: float(),
-          factor: float()
+          model: :fsrs6 | :fsrs7,
+          decay: float() | nil,
+          factor: float() | nil
         }
 
   defstruct parameters: @default_parameters,
@@ -110,6 +129,7 @@ defmodule ExFsrs.Scheduler do
             relearning_steps: @relearning_steps,
             maximum_interval: @maximum_interval,
             enable_fuzzing: true,
+            model: :fsrs6,
             decay: nil,
             factor: nil
 
@@ -118,9 +138,10 @@ defmodule ExFsrs.Scheduler do
 
   ## Options
 
-    * `:parameters` — the 21 FSRS-6 weights. Defaults to the published FSRS-6
-      defaults, which are the result of optimizing across ~20,000 collections.
-      `ExFsrs.Optimizer` fits personal ones.
+    * `:parameters` — 21 FSRS-6 weights, or 34 FSRS-7 weights to use that model
+      instead. Defaults to the published FSRS-6 defaults, which are the result of
+      optimizing across ~20,000 collections. `ExFsrs.Optimizer` fits personal
+      FSRS-6 ones.
     * `:desired_retention` — the probability of recall to schedule for.
       Default `0.9`.
     * `:learning_steps` — minutes between reviews of a new card until it
@@ -131,18 +152,14 @@ defmodule ExFsrs.Scheduler do
     * `:enable_fuzzing` — randomize review-state intervals slightly so cards
       learned together do not stay due together. Default `true`.
 
-  Raises `ArgumentError` unless exactly 21 parameters are given.
+  Raises `ArgumentError` unless exactly 21 or 34 parameters are given.
   """
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
     parameters = Keyword.get(opts, :parameters, @default_parameters)
 
-    unless is_list(parameters) and length(parameters) == @parameter_count do
-      raise ArgumentError,
-            "expected #{@parameter_count} parameters, got #{length(List.wrap(parameters))}"
-    end
-
-    decay = -Enum.at(parameters, 20)
+    model = model(length(List.wrap(parameters)))
+    {decay, factor} = curve_constants(model, parameters)
 
     %__MODULE__{
       parameters: parameters,
@@ -151,9 +168,27 @@ defmodule ExFsrs.Scheduler do
       relearning_steps: Keyword.get(opts, :relearning_steps, @relearning_steps),
       maximum_interval: Keyword.get(opts, :maximum_interval, @maximum_interval),
       enable_fuzzing: Keyword.get(opts, :enable_fuzzing, true),
+      model: model,
       decay: decay,
-      factor: :math.pow(0.9, 1 / decay) - 1
+      factor: factor
     }
+  end
+
+  defp model(@parameter_count), do: :fsrs6
+  defp model(@fsrs7_parameter_count), do: :fsrs7
+
+  defp model(count) do
+    raise ArgumentError,
+          "expected #{@parameter_count} parameters, got #{count} " <>
+            "(FSRS-7 takes #{@fsrs7_parameter_count})"
+  end
+
+  # FSRS-6 has one forgetting curve for every card. FSRS-7's depends on the card.
+  defp curve_constants(:fsrs7, _parameters), do: {nil, nil}
+
+  defp curve_constants(:fsrs6, parameters) do
+    decay = -Enum.at(parameters, 20)
+    {decay, :math.pow(0.9, 1 / decay) - 1}
   end
 
   @doc """
@@ -176,22 +211,35 @@ defmodule ExFsrs.Scheduler do
         review_duration \\ nil
       )
       when rating in @ratings do
-    {stability, difficulty} =
-      compute_stability_difficulty(card, rating, review_datetime, scheduler)
+    check_model!(card, scheduler)
 
-    {state, step, due} = next_schedule(card, rating, stability, review_datetime, scheduler)
-
-    updated_card = %{
+    reviewed =
       card
-      | state: state,
-        step: step,
-        stability: stability,
-        difficulty: difficulty,
-        due: due,
-        last_review: review_datetime
-    }
+      |> Map.merge(next_memory(card, rating, review_datetime, scheduler))
+      |> Map.put(:last_review, review_datetime)
+
+    {state, step, due} = next_schedule(reviewed, rating, review_datetime, scheduler)
+    updated_card = %{reviewed | state: state, step: step, due: due}
 
     {updated_card, ExFsrs.ReviewLog.new(card, rating, review_datetime, review_duration)}
+  end
+
+  # Each model leaves its own numbers on a card, and read by the other they give a
+  # plausible, wrong schedule rather than an error.
+  #
+  # Structs stored whole by an earlier version have neither `:stability_fast` nor
+  # `:model`, and both mean FSRS-6. So does a 0.0 from a column's default.
+  defp check_model!(card, scheduler) do
+    fast = Map.get(card, :stability_fast)
+    card_model = if is_number(fast) and fast > 0, do: :fsrs7, else: :fsrs6
+    scheduler_model = Map.get(scheduler, :model, :fsrs6)
+
+    if has_memory?(card) and card_model != scheduler_model do
+      raise ArgumentError,
+            "card #{card.card_id} was last reviewed with #{inspect(card_model)} and this " <>
+              "scheduler uses #{inspect(scheduler_model)}. Replay the card's history with " <>
+              "reschedule_card/3 to move it."
+    end
   end
 
   # --- State machine ---------------------------------------------------------
@@ -199,50 +247,33 @@ defmodule ExFsrs.Scheduler do
   # Learning and relearning walk their step lists by identical rules; only the
   # state they stay in and the list they read differ. Review-state cards either
   # keep reviewing or lapse into relearning.
-  defp next_schedule(%{state: :learning} = card, rating, stability, datetime, scheduler) do
-    step_through(
-      :learning,
-      scheduler.learning_steps,
-      card,
-      rating,
-      stability,
-      datetime,
-      scheduler
-    )
+  # `card` already has its new memory; its state and step are still the old ones.
+  defp next_schedule(%{state: :learning} = card, rating, datetime, scheduler) do
+    step_through(scheduler.learning_steps, card, rating, datetime, scheduler)
   end
 
-  defp next_schedule(%{state: :relearning} = card, rating, stability, datetime, scheduler) do
-    step_through(
-      :relearning,
-      scheduler.relearning_steps,
-      card,
-      rating,
-      stability,
-      datetime,
-      scheduler
-    )
+  defp next_schedule(%{state: :relearning} = card, rating, datetime, scheduler) do
+    step_through(scheduler.relearning_steps, card, rating, datetime, scheduler)
   end
 
-  defp next_schedule(%{state: :review}, :again, _stability, datetime, %{
-         relearning_steps: [step | _]
-       }) do
+  defp next_schedule(%{state: :review}, :again, datetime, %{relearning_steps: [step | _]}) do
     {:relearning, 0, add_minutes(datetime, step)}
   end
 
-  defp next_schedule(%{state: :review}, _rating, stability, datetime, scheduler) do
-    graduate(stability, datetime, scheduler)
+  defp next_schedule(%{state: :review} = card, _rating, datetime, scheduler) do
+    graduate(card, datetime, scheduler)
   end
 
   # No steps configured: every rating graduates straight to review.
-  defp step_through(_state, [], _card, _rating, stability, datetime, scheduler) do
-    graduate(stability, datetime, scheduler)
+  defp step_through([], card, _rating, datetime, scheduler) do
+    graduate(card, datetime, scheduler)
   end
 
-  defp step_through(state, [first | _], _card, :again, _stability, datetime, _scheduler) do
-    {state, 0, add_minutes(datetime, first)}
+  defp step_through([first | _], card, :again, datetime, _scheduler) do
+    {card.state, 0, add_minutes(datetime, first)}
   end
 
-  defp step_through(state, steps, card, rating, stability, datetime, scheduler) do
+  defp step_through(steps, card, rating, datetime, scheduler) do
     # A card can sit at a step index the current scheduler no longer has —
     # restored from storage, or after the steps were shortened. py-fsrs
     # graduates it; a learning card with no step at all starts at 0.
@@ -250,17 +281,17 @@ defmodule ExFsrs.Scheduler do
 
     cond do
       step >= length(steps) or rating == :easy ->
-        graduate(stability, datetime, scheduler)
+        graduate(card, datetime, scheduler)
 
       rating == :hard ->
-        {state, step, add_minutes(datetime, hard_interval(step, steps))}
+        {card.state, step, add_minutes(datetime, hard_interval(step, steps))}
 
       # :good
       step + 1 == length(steps) ->
-        graduate(stability, datetime, scheduler)
+        graduate(card, datetime, scheduler)
 
       true ->
-        {state, step + 1, add_minutes(datetime, Enum.at(steps, step + 1))}
+        {card.state, step + 1, add_minutes(datetime, Enum.at(steps, step + 1))}
     end
   end
 
@@ -270,8 +301,8 @@ defmodule ExFsrs.Scheduler do
   defp hard_interval(0, [first, second | _]), do: (first + second) / 2.0
   defp hard_interval(step, steps), do: Enum.at(steps, step)
 
-  defp graduate(stability, datetime, scheduler) do
-    days = stability |> next_interval(scheduler) |> maybe_fuzz(scheduler)
+  defp graduate(card, datetime, scheduler) do
+    days = card |> next_interval(scheduler) |> maybe_fuzz(scheduler)
     {:review, nil, DateTime.add(datetime, days, :day)}
   end
 
@@ -289,22 +320,45 @@ defmodule ExFsrs.Scheduler do
 
   # --- Memory state ----------------------------------------------------------
 
-  defp compute_stability_difficulty(%{stability: s, difficulty: d}, rating, _datetime, scheduler)
-       when is_nil(s) or is_nil(d) or s <= 0 do
-    {initial_stability(rating, scheduler), initial_difficulty(rating, scheduler)}
+  # The card fields a review changes in the model's memory of the card.
+  defp next_memory(card, rating, datetime, %{model: :fsrs7} = scheduler) do
+    memory = if has_memory?(card), do: card
+
+    FSRS7.next_memory(scheduler.parameters, memory, elapsed_days(card, datetime), rating)
   end
 
-  defp compute_stability_difficulty(card, rating, datetime, scheduler) do
-    difficulty = next_difficulty(card.difficulty, rating, scheduler)
+  defp next_memory(card, rating, datetime, scheduler) do
+    if has_memory?(card) do
+      %{
+        stability: reviewed_stability(card, rating, datetime, scheduler),
+        stability_fast: nil,
+        difficulty: next_difficulty(card.difficulty, rating, scheduler)
+      }
+    else
+      %{
+        stability: initial_stability(rating, scheduler),
+        stability_fast: nil,
+        difficulty: initial_difficulty(rating, scheduler)
+      }
+    end
+  end
 
+  defp has_memory?(%{stability: s, difficulty: d}), do: s != nil and d != nil and s > 0
+
+  defp reviewed_stability(card, rating, datetime, scheduler) do
     if days_since_last_review(card, datetime) < 1 do
-      {short_term_stability(card.stability, rating, scheduler), difficulty}
+      short_term_stability(card.stability, rating, scheduler)
     else
       retrievability = get_retrievability(card, datetime, scheduler)
-
-      {next_stability(card.difficulty, card.stability, retrievability, rating, scheduler),
-       difficulty}
+      next_stability(card.difficulty, card.stability, retrievability, rating, scheduler)
     end
+  end
+
+  # FSRS-7 counts the time between reviews exactly, as fractional days.
+  defp elapsed_days(%{last_review: nil}, _datetime), do: 0.0
+
+  defp elapsed_days(%{last_review: last_review}, datetime) do
+    DateTime.diff(datetime, last_review, :microsecond) / 86_400_000_000
   end
 
   defp days_since_last_review(%{last_review: nil}, _datetime), do: -1
@@ -397,18 +451,43 @@ defmodule ExFsrs.Scheduler do
   # --- Intervals -------------------------------------------------------------
 
   @doc """
-  The interval in days at which a card of the given stability is expected to
-  drop to the scheduler's desired retention.
+  The interval in whole days at which a card is expected to drop to the
+  scheduler's desired retention.
 
-  At least 1 and at most `maximum_interval`.
+  Takes a reviewed card or, for FSRS-6 only, its stability: under FSRS-7 the
+  interval depends on the card's whole memory. At least 1 and at most
+  `maximum_interval`.
   """
-  @spec next_interval(float(), t()) :: pos_integer()
+  @spec next_interval(ExFsrs.t() | float(), t()) :: pos_integer()
+  def next_interval(card_or_stability, scheduler)
+
+  def next_interval(%ExFsrs{} = card, %__MODULE__{model: :fsrs7} = scheduler) do
+    check_model!(card, scheduler)
+
+    scheduler.parameters
+    |> FSRS7.next_interval(card, scheduler.desired_retention)
+    |> whole_days(scheduler)
+  end
+
+  def next_interval(%ExFsrs{} = card, scheduler) do
+    check_model!(card, scheduler)
+    next_interval(card.stability, scheduler)
+  end
+
+  def next_interval(_stability, %__MODULE__{model: :fsrs7}) do
+    raise ArgumentError, "an FSRS-7 interval needs the whole card, not only its stability"
+  end
+
   def next_interval(stability, %__MODULE__{} = scheduler) do
-    (stability / scheduler.factor *
-       (:math.pow(scheduler.desired_retention, 1 / scheduler.decay) - 1))
-    |> round()
-    |> max(1)
-    |> min(scheduler.maximum_interval)
+    whole_days(
+      stability / scheduler.factor *
+        (:math.pow(scheduler.desired_retention, 1 / scheduler.decay) - 1),
+      scheduler
+    )
+  end
+
+  defp whole_days(days, scheduler) do
+    days |> round() |> max(1) |> min(scheduler.maximum_interval)
   end
 
   @doc """
@@ -451,8 +530,9 @@ defmodule ExFsrs.Scheduler do
 
   Follows the FSRS-6 forgetting curve
   `(1 + factor × elapsed_days / stability) ^ decay`, where elapsed days are
-  counted from the card's last review and floored at 0. A card that has never
-  been reviewed, or has no stability, has retrievability `0.0`.
+  counted from the card's last review and floored at 0. Under FSRS-7 it is
+  `ExFsrs.FSRS7.retrievability/3` at the exact time elapsed. A card that has
+  never been reviewed, or has no stability, has retrievability `0.0`.
   """
   @spec get_retrievability(ExFsrs.t(), DateTime.t(), t()) :: float()
   def get_retrievability(card, datetime, scheduler)
@@ -462,7 +542,13 @@ defmodule ExFsrs.Scheduler do
 
   def get_retrievability(%ExFsrs{last_review: nil}, _datetime, _scheduler), do: 0.0
 
+  def get_retrievability(%ExFsrs{} = card, datetime, %__MODULE__{model: :fsrs7} = scheduler) do
+    check_model!(card, scheduler)
+    FSRS7.retrievability(scheduler.parameters, card, elapsed_days(card, datetime))
+  end
+
   def get_retrievability(%ExFsrs{} = card, datetime, %__MODULE__{} = scheduler) do
+    check_model!(card, scheduler)
     elapsed_days = max(0, DateTime.diff(datetime, card.last_review, :day))
     :math.pow(1 + scheduler.factor * elapsed_days / card.stability, scheduler.decay)
   end
@@ -472,7 +558,7 @@ defmodule ExFsrs.Scheduler do
   @doc """
   Rebuilds a card by replaying its review history through this scheduler.
 
-  Use it after changing parameters, retention or steps: the result is the card
+  Use it after changing parameters, retention, steps or model: the result is the card
   as it would be had this scheduler been in use all along. The replay honours
   `enable_fuzzing`, so disable it for a deterministic result.
 
