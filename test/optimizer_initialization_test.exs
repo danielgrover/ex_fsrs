@@ -155,6 +155,81 @@ defmodule ExFsrs.Optimizer.InitializationTest do
       assert fitted == Enum.sort(fitted), "expected non-decreasing, got #{inspect(fitted)}"
     end
 
+    # Searching for the lowest loss anywhere finds 0.05 for that one card, and
+    # keeping the ratings in order then pulls the others about.
+    test "one failed card does not move a rating off its default" do
+      good = cards(3, for(i <- 1..600, do: {rem(i, 4) + 1, rem(i, 10) != 0}))
+
+      assert [_, _, _, 8.2956] =
+               Initialization.initial_stability(good ++ cards(4, [{8, false}]), @defaults)
+    end
+
+    # fsrs-rs #477: Easy pulls Good down, which only then falls below Hard.
+    test "keeps correcting pairs until every rating is in order" do
+      sequences =
+        cards(2, for(i <- 1..200, do: {4, rem(i, 8) != 0})) ++
+          cards(3, for(i <- 1..100, do: {8, rem(i, 12) != 0})) ++
+          cards(4, for(i <- 1..100, do: {4, rem(i, 2) != 0}))
+
+      assert [again, again, again, again] =
+               Initialization.initial_stability(sequences, @defaults)
+
+      assert again > 1.0
+    end
+
+    # The formulas are fsrs-optimizer's, one pair at a time.
+    test "fills in the two ratings never used from the two that were" do
+      {w1, w2} = {0.41, 0.54}
+      both = w1 + w2 - w1 * w2
+      mix = fn a, b, x -> :math.pow(a, x) * :math.pow(b, 1 - x) end
+
+      reference = %{
+        {1, 2} => fn [a, b, _, _] ->
+          c = mix.(b, a, 1 / (1 - w1))
+          [a, b, c, mix.(c, b, 1 / w2)]
+        end,
+        {1, 3} => fn [a, _, c, _] ->
+          b = mix.(a, c, w1)
+          [a, b, c, mix.(c, b, 1 / w2)]
+        end,
+        {1, 4} => fn [a, _, _, d] -> [a, mix.(a, d, w1 / both), mix.(d, a, w2 / both), d] end,
+        {2, 3} => fn [_, b, c, _] -> [mix.(b, c, 1 / w1), b, c, mix.(c, b, 1 / w2)] end,
+        {2, 4} => fn [_, b, _, d] ->
+          c = mix.(d, b, w2)
+          [mix.(b, c, 1 / w1), b, c, d]
+        end,
+        {3, 4} => fn [_, _, c, d] ->
+          b = mix.(c, d, 1 / (1 - w2))
+          [mix.(b, c, 1 / w1), b, c, d]
+        end
+      }
+
+      for {{low, high}, expected} <- reference do
+        sequences =
+          cards(low, for(i <- 1..100, do: {2, rem(i, 8) != 0})) ++
+            cards(high, for(i <- 1..100, do: {4, rem(i, 10) != 0}))
+
+        fitted = Initialization.initial_stability(sequences, @defaults)
+
+        assert fitted == Enum.uniq(fitted), "#{low} and #{high}: #{inspect(fitted)}"
+
+        for {actual, wanted} <- Enum.zip(fitted, expected.(fitted)) do
+          assert_in_delta actual, wanted, wanted * 1.0e-12, "#{low} and #{high}"
+        end
+      end
+    end
+
+    test "smooths toward the pass rate of every scored review, not only first ones" do
+      sequences = cards(3, for(i <- 1..30, do: {rem(i, 5) + 1, rem(i, 3) != 0}))
+      later = %Data.Review{rating: 3, elapsed_days: 9, label: 1.0, counts_for_loss?: true}
+      with_later = for {id, reviews} <- sequences, do: {id, reviews ++ [later, later]}
+
+      [_, _, good, _] = Initialization.initial_stability(sequences, @defaults)
+      [_, _, higher, _] = Initialization.initial_stability(with_later, @defaults)
+
+      assert higher > good
+    end
+
     test "falls back to the defaults with no usable observations" do
       sequences = [
         {1, [%Data.Review{rating: 3, elapsed_days: -1, label: 1.0, counts_for_loss?: false}]}

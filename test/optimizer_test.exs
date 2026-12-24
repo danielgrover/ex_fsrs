@@ -141,6 +141,27 @@ defmodule ExFsrs.OptimizerTest do
                Optimizer.predictions(logs, ExFsrs.Scheduler.new().parameters)
     end
 
+    test "same-day repeats do not advance the review index" do
+      start = ~U[2024-01-01 09:00:00Z]
+
+      logs =
+        for minutes <- [0, 1, 10, 3 * 1440, 3 * 1440 + 10, 9 * 1440],
+            do: {1, :good, DateTime.add(start, minutes, :minute)}
+
+      assert [{_p1, 1.0, 2, 2, 0}, {_p2, 1.0, 5, 3, 0}] =
+               Optimizer.predictions(logs, ExFsrs.Scheduler.new().parameters)
+    end
+
+    test "FSRS-7 weights are refused", ctx do
+      weights = ExFsrs.FSRS7.default_parameters()
+
+      for score <- [&Optimizer.predictions/2, &Optimizer.batch_loss/2, &Optimizer.evaluate/2] do
+        assert_raise ArgumentError, ~r/21 FSRS-6 parameters, got 34/, fn ->
+          score.(ctx.sequences, weights)
+        end
+      end
+    end
+
     test "evaluate reports log loss consistent with batch_loss", ctx do
       parameters = ExFsrs.Scheduler.new().parameters
       report = Optimizer.evaluate(ctx.sequences, parameters)
@@ -261,6 +282,27 @@ defmodule ExFsrs.OptimizerTest do
   end
 
   describe "compute_optimal_parameters/2" do
+    test "takes no step on reviews that are not scored" do
+      start = ~U[2024-01-01 09:00:00Z]
+
+      # One full minibatch, then a card reviewed only once.
+      logs =
+        for(id <- 1..512, day <- [0, 3], do: {id, :good, DateTime.add(start, day, :day)}) ++
+          [{513, :good, start}]
+
+      assert logs |> Data.build_sequences() |> Optimizer.minibatch_sizes(1..513) == [512]
+
+      test = self()
+
+      Optimizer.compute_optimal_parameters(logs,
+        card_orders: List.duplicate(Enum.to_list(1..513), 5),
+        on_step: fn step -> send(test, {:step, step.step}) end
+      )
+
+      for step <- 0..4, do: assert_received({:step, ^step})
+      refute_received {:step, _}
+    end
+
     test "returns the defaults unchanged when there is too little data" do
       start = ~U[2024-01-01 09:00:00Z]
 

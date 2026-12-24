@@ -19,7 +19,7 @@ if Code.ensure_loaded?(Nx) do
     large ones get coarse:
 
       * `delta_t` — days since the card's last review
-      * `i` — how many times the card has been reviewed
+      * `i` — how many times the card has been reviewed, same-day repeats aside
       * `lapses` — how often it has been forgotten
 
     Within each bucket it takes the mean prediction and the mean outcome, then

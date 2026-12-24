@@ -252,15 +252,11 @@ if Code.ensure_loaded?(Nx) do
         ) do
       retrievability = Model.retrievability(params, stability, elapsed)
 
-      # Cross-entropy is evaluated on every lane and masked afterwards, but a
-      # same-day or padding lane has elapsed == 0 and so a prediction of exactly
-      # 1.0, where log(1 - 1) is -inf. binary_cross_entropy clamps that to a
-      # finite *value*, yet the gradient of the log at that point is still
-      # infinite, and multiplying it by a zero mask yields NaN rather than zero.
-      # Substituting a benign prediction *before* the log keeps the gradient
-      # finite in the lanes the mask discards. The unmasked retrievability is
-      # still what feeds the stability branch below, which has no singularity
-      # at elapsed == 0.
+      # Cross-entropy is evaluated on every lane and masked afterwards. A same-day
+      # or padding lane has elapsed == 0 and so a prediction of exactly 1.0, which
+      # is no prediction at all: replace it before the loss, so that nothing in a
+      # discarded lane can reach the gradient. The stability branch below still
+      # uses the unmasked retrievability, which is well behaved there.
       safe_retrievability = Nx.select(Nx.equal(scored, 1), retrievability, c(0.5))
 
       total =

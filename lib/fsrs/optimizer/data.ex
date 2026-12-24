@@ -189,15 +189,19 @@ if Code.ensure_loaded?(Nx) do
     defp time_key(number) when is_number(number), do: number
 
     @doc """
-    Stops scoring reviews that sit in outlier intervals, as `fsrs-optimizer` does.
+    Stops scoring reviews that sit in outlier intervals.
 
-    > #### Measured harmful {: .warning}
+    > #### Measured harmful, and not `fsrs-optimizer`'s method {: .warning}
     >
     > Across 83 collections this turned a significant 2% improvement into a
     > non-significant 0.8% one, and lost head to head on 48 of 83. It hurts most
     > on collections of 2,000-8,000 reviews, which is where the other upgrades
-    > help most. See the README. It is implemented for completeness rather than
-    > because it is recommended.
+    > help most. See the README.
+    >
+    > `fsrs-optimizer` and `fsrs-rs` look only at each card's first long-term
+    > review, budget 5% of each first rating's group, and drop the whole card. This
+    > looks at every scored review, allows each first rating 5% of them all, and
+    > stops scoring just that review. So the measurement is of this function, not of theirs.
 
     A collection accumulates reviews that say more about the user's life than
     their memory: the card they came back to after a year away, or an interval
@@ -207,13 +211,13 @@ if Code.ensure_loaded?(Nx) do
     Reviews are grouped by the card's first rating and by elapsed days. Buckets
     are then considered sparsest-first, longest-interval-first, and dropped:
 
-      * unconditionally, while fewer than `max(5% of reviews, 20)` have been
-        dropped so far;
+      * unconditionally, while fewer than `max(5% of all reviews, 20)` have been
+        dropped for that first rating, so up to 20% across the four;
       * after that budget is spent, only if the bucket is genuinely thin (fewer
         than 6 reviews) or the interval is implausibly long — over 100 days, or
         over 365 for cards first rated Easy, which legitimately get long ones.
 
-    Note the sharp edge, inherited from `fsrs-optimizer`: past the budget the
+    Note the sharp edge: past the budget the
     "fewer than 6" rule applies to every remaining bucket, so a collection whose
     intervals are *all* thinly populated loses all of them. Real collections
     repeat common intervals hundreds of times and are unaffected, but callers
@@ -221,15 +225,8 @@ if Code.ensure_loaded?(Nx) do
     optimizer returns the default parameters below its training threshold, so
     this degrades rather than failing.
 
-    Dropped reviews stay in the sequence and still advance the
-    card's state; they simply stop contributing to the loss, which is what
-    `fsrs-optimizer` does by dropping the training row while leaving the card's
-    history intact.
-
-    `fsrs-optimizer` also has `remove_non_continuous_rows`, which truncates a
-    card at the first gap in its review index. That has no analogue here:
-    sequences are built contiguously from a card's own reviews, so there are no
-    gaps to find.
+    Dropped reviews stay in the sequence and still advance the card's state; they
+    simply stop contributing to the loss.
     """
     def remove_outliers(sequences) do
       scored =

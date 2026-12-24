@@ -46,7 +46,7 @@ defmodule ExFsrs.Optimizer.Initialization do
   """
   def initial_stability(sequences, defaults) do
     observations = observations(sequences)
-    average_recall = average_recall(observations)
+    average_recall = average_recall(sequences)
 
     fitted =
       observations
@@ -79,12 +79,16 @@ defmodule ExFsrs.Optimizer.Initialization do
 
   defp observation([]), do: []
 
-  # The overall pass rate, used to smooth thinly-populated intervals.
-  defp average_recall([]), do: 0.9
+  # The pass rate over every scored review, used to smooth thinly-populated
+  # intervals. Not the pass rate of the observations: a card's first long-term
+  # review is recalled less often than its later ones.
+  defp average_recall(sequences) do
+    labels =
+      for {_card_id, reviews} <- sequences, review <- reviews, review.counts_for_loss? do
+        review.label
+      end
 
-  defp average_recall(observations) do
-    Enum.sum(Enum.map(observations, fn {_rating, _delta_t, label} -> label end)) /
-      Enum.count(observations)
+    if labels == [], do: 0.9, else: Enum.sum(labels) / Enum.count(labels)
   end
 
   @doc """
@@ -124,7 +128,7 @@ defmodule ExFsrs.Optimizer.Initialization do
   buckets, independently of the ordering rules layered on top.
   """
   def fit_stability(buckets, default) do
-    minimize(&loss(&1, buckets, default))
+    minimize(buckets, default)
   end
 
   @doc """
@@ -153,51 +157,80 @@ defmodule ExFsrs.Optimizer.Initialization do
     :math.pow(1 + factor * delta_t / stability, @decay)
   end
 
-  # A bounded one-dimensional minimum. The loss is smooth but not guaranteed
-  # unimodal over four orders of magnitude, so a log-spaced scan brackets the
-  # minimum before golden-section refines it. `fsrs-optimizer` uses L-BFGS-B
-  # from the default; this does not reproduce its path, only its answer.
-  defp minimize(loss) do
-    scan =
-      for i <- 0..96 do
-        stability =
-          @stability_min *
-            :math.pow(@stability_max / @stability_min, i / 96)
+  # The minimum of `loss/3`, found as `fsrs-rs` finds it. The pull toward the
+  # default has a constant slope, so where the data pulls less than that at the
+  # default, the default is the answer. Otherwise the data's slope there says
+  # which side to search. Scanning the whole range for the lowest loss instead
+  # lets one failed review drag a rating to nearly zero: few observations leave a
+  # second minimum there.
+  defp minimize(buckets, default) do
+    pull = 1 / @l1_scale
+    {slope, _curvature} = log_loss_slope(buckets, default)
 
-        {loss.(stability), stability}
-      end
-
-    {_value, best} = Enum.min_by(scan, fn {value, _stability} -> value end)
-
-    index = Enum.find_index(scan, fn {_value, stability} -> stability == best end)
-    {_v, low} = Enum.at(scan, max(index - 1, 0))
-    {_v, high} = Enum.at(scan, min(index + 1, 96))
-
-    golden_section(loss, low, high, 80)
+    cond do
+      abs(slope) <= pull -> default
+      slope > 0 -> search(buckets, -pull, @stability_min, default, @stability_min)
+      true -> search(buckets, pull, default, @stability_max, @stability_max)
+    end
   end
 
-  @invphi 0.6180339887498949
+  # `far` is the end away from the default: the answer if the loss is still
+  # falling when it gets there.
+  defp search(buckets, pull, low, high, far) do
+    {slope, _curvature} = log_loss_slope(buckets, far)
+    start = if far == low, do: high, else: low
 
-  defp golden_section(_loss, low, high, 0), do: (low + high) / 2
+    if (far == low and slope + pull >= 0) or (far == high and slope + pull <= 0),
+      do: far,
+      else: newton(buckets, pull, start, low, high, 80)
+  end
 
-  defp golden_section(loss, low, high, iterations) do
-    span = high - low
-    c = high - @invphi * span
-    d = low + @invphi * span
+  # Newton's method on the slope, falling back to halving the bracket whenever a
+  # step would leave it.
+  defp newton(_buckets, _pull, stability, _low, _high, 0), do: stability
 
-    if loss.(c) < loss.(d) do
-      golden_section(loss, low, d, iterations - 1)
-    else
-      golden_section(loss, c, high, iterations - 1)
-    end
+  defp newton(buckets, pull, stability, low, high, steps) do
+    {slope, curvature} = log_loss_slope(buckets, stability)
+    slope = slope + pull
+    {low, high} = if slope > 0, do: {low, stability}, else: {stability, high}
+
+    step = if curvature > 0, do: stability - slope / curvature, else: low
+    next = if step > low and step < high, do: step, else: (low + high) / 2
+
+    if abs(next - stability) <= stability * 1.0e-14,
+      do: next,
+      else: newton(buckets, pull, next, low, high, steps - 1)
+  end
+
+  # First and second derivatives of the log loss with respect to stability.
+  defp log_loss_slope(buckets, stability) do
+    factor = :math.pow(0.9, 1 / @decay) - 1
+
+    Enum.reduce(buckets, {0.0, 0.0}, fn {delta_t, recall, count}, {slope, curvature} ->
+      scaled = delta_t * factor
+      predicted = :math.pow(1 + scaled / stability, @decay)
+      relative = -@decay * scaled / (stability * (stability + scaled))
+      error = (predicted - recall) / (1 - predicted)
+
+      bend =
+        (1 - recall) * predicted * :math.pow(relative / (1 - predicted), 2) -
+          error * relative * (1 / stability + 1 / (stability + scaled))
+
+      {slope + count * error * relative, curvature + count * bend}
+    end)
   end
 
   # Higher ratings must not produce lower initial stability. Where they do, the
   # rating backed by fewer observations gives way to the better-evidenced one.
+  # Fixing one pair can break a pair already checked, so the pass repeats until
+  # nothing moves, as fsrs-rs does (#477).
   defp enforce_monotonicity(fitted) do
     pairs = [{1, 2}, {2, 3}, {3, 4}, {1, 3}, {2, 4}, {1, 4}]
 
-    Enum.reduce(pairs, fitted, &reconcile_pair(&2, &1))
+    case Enum.reduce(pairs, fitted, &reconcile_pair(&2, &1)) do
+      ^fitted -> fitted
+      changed -> enforce_monotonicity(changed)
+    end
   end
 
   # If the lower rating fitted higher, the pair collapses onto whichever value
@@ -237,46 +270,32 @@ defmodule ExFsrs.Optimizer.Initialization do
   end
 
   # Ratings the user never pressed are interpolated from the ones they did,
-  # using fsrs-optimizer's weights between adjacent ratings.
+  # using fsrs-optimizer's weights between adjacent ratings. Each step fills one
+  # rating from a pair already known, as `a^x * b^(1 - x)`, and is skipped when
+  # the rating is present. In this order any two ratings are enough for all four.
+  # Writing it as `b * (a / b)^x` returns equal inputs unchanged.
   defp interpolate(stabilities) do
     stabilities
-    |> fill(2, [{1, 3}], fn s -> :math.pow(s[1], @w1) * :math.pow(s[3], 1 - @w1) end)
-    |> fill(3, [{2, 4}], fn s -> :math.pow(s[2], 1 - @w2) * :math.pow(s[4], @w2) end)
-    |> fill(1, [{2, 3}], fn s ->
-      :math.pow(s[2], 1 / @w1) * :math.pow(s[3], 1 - 1 / @w1)
-    end)
-    |> fill(4, [{2, 3}], fn s ->
-      :math.pow(s[2], 1 - 1 / @w2) * :math.pow(s[3], 1 / @w2)
-    end)
-    |> fill_remaining()
+    |> fill(2, {1, 3}, @w1)
+    |> fill(2, {3, 4}, 1 / (1 - @w2))
+    |> fill(2, {1, 4}, @w1 / (@w1 + @w2 - @w1 * @w2))
+    |> fill(3, {2, 4}, 1 - @w2)
+    |> fill(3, {1, 2}, 1 - 1 / (1 - @w1))
+    |> fill(1, {2, 3}, 1 / @w1)
+    |> fill(4, {2, 3}, 1 - 1 / @w2)
   end
 
-  defp fill(stabilities, rating, required, formula) do
-    needed = Enum.flat_map(required, fn {a, b} -> [a, b] end)
+  defp fill(stabilities, rating, {a, b}, exponent) do
+    case stabilities do
+      %{^rating => _known} ->
+        stabilities
 
-    if Map.has_key?(stabilities, rating) or
-         not Enum.all?(needed, &Map.has_key?(stabilities, &1)) do
-      stabilities
-    else
-      Map.put(stabilities, rating, formula.(stabilities))
+      %{^a => from_a, ^b => from_b} ->
+        Map.put(stabilities, rating, from_b * :math.pow(from_a / from_b, exponent))
+
+      _pair_unknown ->
+        stabilities
     end
-  end
-
-  # Anything still missing after interpolation takes the nearest known rating,
-  # which keeps the result ordered without inventing a value.
-  defp fill_remaining(stabilities) do
-    Enum.reduce(1..4, stabilities, fn rating, acc ->
-      if Map.has_key?(acc, rating) do
-        acc
-      else
-        nearest =
-          acc
-          |> Map.keys()
-          |> Enum.min_by(&abs(&1 - rating))
-
-        Map.put(acc, rating, acc[nearest])
-      end
-    end)
   end
 
   defp clamp(stability), do: stability |> min(@stability_max) |> max(@stability_min)

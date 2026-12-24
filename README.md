@@ -257,7 +257,7 @@ ExFsrs.Optimizer.batch_loss(logs, parameters)
 #=> 0.3655   mean log loss; cheapest way to compare two parameter sets
 
 ExFsrs.Optimizer.evaluate(logs, parameters)
-#=> %{rmse_bins: 0.0557, log_loss: 0.3655, reviews: 1425}
+#=> %{rmse_bins: ..., log_loss: 0.3655, reviews: 1425}
 ```
 
 `evaluate/2` reports RMSE(bins) and log loss using `srs-benchmark`'s
@@ -336,6 +336,11 @@ variant sees identical conditions:
 | `initialize` + `regularization: 2.0`                 | +1.76%     | +4.33%              | +0.63% | 49/83    | **0.004**  |
 | `initialize` + `regularization: 1.0` + `recency`     | +2.03%     | +4.85%              | +1.03% | 56/83    | **0.0008** |
 
+> These figures, and the outlier ones below, predate fixes to
+> how `initialize` fits thin data and fills in unused ratings, and to which
+> reviews RMSE(bins) counts. On the repository's own fixture the fitted `w[0..3]` moved
+> by 1-7%. They have not been measured again, which needs the gated dataset.
+
 Positive numbers are improvements over plain py-fsrs optimization. Recency
 weighting is worth adding: it beats the same configuration without it on 54 of
 83 collections (p = 0.012). A Friedman test across the three configurations
@@ -376,9 +381,10 @@ Two cautions, both learned the hard way here:
 
 ### Outlier removal, which does not help
 
-`fsrs-optimizer`'s fourth refinement drops reviews sitting in sparse or
-implausibly long interval buckets. It is implemented as
-`ExFsrs.Optimizer.Data.remove_outliers/1`, measured, and on this evidence it
+`fsrs-optimizer`'s fourth refinement drops cards whose first interval sits in a
+sparse or implausibly long bucket. `ExFsrs.Optimizer.Data.remove_outliers/1` is
+a broader variation: it looks at every scored review rather than each card's
+first, and stops scoring the review rather than dropping the card. Measured, it
 should not be used:
 
 | variant                          | vs py-fsrs | improved | Wilcoxon p |
@@ -399,12 +405,9 @@ head to head it is 1.26% *worse* and wins on only 35 of 83 collections
 
 It hurts most in exactly the band where the other upgrades help most. On these
 collections it discards a median of 18% of scored reviews — far more than its
-nominal 5% budget, because past that budget every bucket with fewer than 6
-reviews is dropped. `fsrs-optimizer` expands each card into one row per history
-prefix, so its buckets hold many more rows than the one observation per card
-this representation gives them; the same threshold therefore removes more here.
-The port is faithful to the algorithm; the data it is applied to is shaped
-differently.
+nominal 5% budget, because each first rating gets that budget to itself, and
+past it every bucket with fewer than 6 reviews is dropped. This says nothing
+about `fsrs-optimizer`'s own rule, which has not been measured here.
 
 Long absences interact with it too: a user returning after a summer produces
 exactly the over-100-day intervals it drops, and those reviews are real evidence

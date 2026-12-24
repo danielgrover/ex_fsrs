@@ -31,8 +31,8 @@ if Code.ensure_loaded?(Nx) do
           recency: true
         )
 
-    `ExFsrs.Optimizer.Data.remove_outliers/1` implements the fourth refinement,
-    but measurement says not to use it — see the README.
+    `ExFsrs.Optimizer.Data.remove_outliers/1` is a variation on their fourth
+    refinement, but measurement says not to use it — see the README.
 
     ## Fitting it into an application
 
@@ -154,13 +154,15 @@ if Code.ensure_loaded?(Nx) do
         Defaults to `false`, which keeps py-fsrs's behaviour.
 
       * `:model` — `:batched` (default) advances every card in a minibatch
-        together; `:scalar` walks reviews one at a time. Same arithmetic, and
-        the two are diffed against each other in the test suite, but `:scalar`
-        is markedly slower. It is kept as the reference implementation.
+        together; `:scalar` walks reviews one at a time; `:loop` is the batched
+        model as a `defn` `while`, which can be compiled and needs Nx 1.0 or
+        later. Same arithmetic, and each is diffed against `:scalar` in the test
+        suite. `:scalar` is markedly slower and is kept as the reference.
 
-      * `:compiler` — an `Nx.Defn` compiler such as `EXLA` for the batched
-        model. Minibatch shapes are rounded onto a small ladder so one compiled
-        executable is reused across many minibatches.
+      * `:compiler` — an `Nx.Defn` compiler such as `EXLA`, for `model: :loop`
+        only; the other models ignore it. Minibatch shapes are rounded onto a
+        small ladder so one compiled executable is reused across many
+        minibatches.
     """
     def compute_optimal_parameters(logs, opts \\ []) do
       sequences = to_sequences(logs, recency: Keyword.get(opts, :recency, false))
@@ -178,10 +180,11 @@ if Code.ensure_loaded?(Nx) do
 
     Replays each card at the given parameters and returns one
     `{prediction, outcome, delta_t, review_index, lapses}` tuple per scored
-    review — what RMSE(bins) needs to group by.
+    review — what RMSE(bins) needs to group by. `review_index` counts the card's
+    first review and its scored ones; same-day repeats do not advance it.
     """
     def predictions(logs_or_sequences, parameters) when is_list(parameters) do
-      predictions(logs_or_sequences, Nx.tensor(parameters, type: :f64))
+      predictions(logs_or_sequences, to_params(parameters))
     end
 
     def predictions(logs_or_sequences, %Nx.Tensor{} = params) do
@@ -191,10 +194,10 @@ if Code.ensure_loaded?(Nx) do
     end
 
     defp card_predictions(params, reviews) do
-      {rows, _state, _lapses} =
-        reviews
-        |> Enum.with_index(1)
-        |> Enum.reduce({[], nil, 0}, fn {review, index}, {rows, state, lapses} ->
+      {rows, _state, _counts} =
+        Enum.reduce(reviews, {[], nil, {1, 0}}, fn review, {rows, state, {index, lapses}} ->
+          index = if review.counts_for_loss?, do: index + 1, else: index
+
           rows =
             if review.counts_for_loss? do
               {stability, _difficulty} = state
@@ -211,7 +214,7 @@ if Code.ensure_loaded?(Nx) do
           # is the same condition that makes a review scoreable.
           lapses = lapses + if(review.counts_for_loss? and review.rating == 1, do: 1, else: 0)
 
-          {rows, Model.step(params, state, review.rating, review.elapsed_days), lapses}
+          {rows, Model.step(params, state, review.rating, review.elapsed_days), {index, lapses}}
         end)
 
       Enum.reverse(rows)
@@ -242,7 +245,7 @@ if Code.ensure_loaded?(Nx) do
     def batch_loss(logs_or_sequences, parameters)
 
     def batch_loss(logs_or_sequences, parameters) when is_list(parameters) do
-      batch_loss(logs_or_sequences, Nx.tensor(parameters, type: :f64))
+      batch_loss(logs_or_sequences, to_params(parameters))
     end
 
     def batch_loss(logs_or_sequences, %Nx.Tensor{} = params) do
@@ -259,6 +262,17 @@ if Code.ensure_loaded?(Nx) do
       end
 
       Nx.to_number(total) / count
+    end
+
+    # FSRS-7's 34 weights would otherwise be read as FSRS-6's first 21.
+    defp to_params(parameters) do
+      params = Nx.tensor(parameters, type: :f64)
+
+      if Nx.size(params) != 21 do
+        raise ArgumentError, "the optimizer scores 21 FSRS-6 parameters, got #{Nx.size(params)}"
+      end
+
+      params
     end
 
     # Already-built sequences pass straight through, so callers scoring several
@@ -533,7 +547,10 @@ if Code.ensure_loaded?(Nx) do
           split_card(reviews, false, acc)
         end)
 
-      chunks = if current == [], do: chunks, else: [Enum.reverse(current) | chunks]
+      # An epoch can end on reviews that are not scored. They have no loss to step
+      # on, and py-fsrs skips them; stepping anyway would let Adam's momentum move
+      # the parameters and push the learning-rate schedule past its end.
+      chunks = if scored_count(current) == 0, do: chunks, else: [Enum.reverse(current) | chunks]
 
       Enum.reverse(chunks)
     end

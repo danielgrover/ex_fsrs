@@ -18,15 +18,27 @@ if Code.ensure_loaded?(Nx) do
     Binary cross-entropy between a predicted probability and a 0/1 label.
 
     Matches `torch.nn.BCELoss` for a single element, including its log clamping.
+
+    A prediction can round to exactly 1.0 when stability is astronomically
+    large. The clamp bounds the *value* there, but the log's gradient is still
+    infinite and turns every parameter into NaN. Those predictions skip the logs:
+    the loss is 0 or 100, the same as clamped, with a finite gradient.
     """
     def binary_cross_entropy(prediction, label) do
-      log_p = Nx.max(Nx.log(prediction), c(@log_min))
-      log_1_p = Nx.max(Nx.log(Nx.subtract(1, prediction)), c(@log_min))
+      saturated? = Nx.logical_or(Nx.less_equal(prediction, 0), Nx.greater_equal(prediction, 1))
+      inside = Nx.select(saturated?, c(0.5), prediction)
 
-      Nx.negate(
-        Nx.add(
-          Nx.multiply(label, log_p),
-          Nx.multiply(Nx.subtract(1, label), log_1_p)
+      log_p = Nx.max(Nx.log(inside), c(@log_min))
+      log_1_p = Nx.max(Nx.log(Nx.subtract(1, inside)), c(@log_min))
+
+      Nx.select(
+        saturated?,
+        Nx.multiply(Nx.pow(Nx.subtract(prediction, label), 2), c(-@log_min)),
+        Nx.negate(
+          Nx.add(
+            Nx.multiply(label, log_p),
+            Nx.multiply(Nx.subtract(1, label), log_1_p)
+          )
         )
       )
     end
@@ -35,8 +47,7 @@ if Code.ensure_loaded?(Nx) do
     # parameter that naturally varies a lot is penalized less for moving, so the
     # penalty means the same thing for w[3] (initial stability for Easy, which
     # ranges over tens of days) as for w[7] (difficulty mean reversion, which
-    # barely moves). fsrs-optimizer omits this and penalizes every parameter
-    # equally.
+    # barely moves). fsrs-optimizer uses the same values.
     @params_stddev [
       6.43,
       9.66,
